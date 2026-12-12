@@ -75,6 +75,18 @@ def check_date_filter(date_str, filter_enabled=True):
         return False, f"Lỗi định dạng ngày ({date_str})"
 
 
+def facebook_date_string(result):
+    try:
+        if result.get('timestamp') is not None:
+            return datetime.fromtimestamp(float(result['timestamp']), VN_TZ).strftime('%d/%m/%Y')
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    try:
+        return datetime.strptime(str(result.get('date')), '%Y%m%d').strftime('%d/%m/%Y')
+    except (ValueError, TypeError):
+        return 'N/A'
+
+
 def decode_unicode_escapes(text):
     if not text:
         return ''
@@ -628,7 +640,7 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
                             f"• /loc_on : Bật lọc theo mốc ngày tháng trước\n"
                             f"• /loc_off : Tắt lọc (Lấy tất cả)\n"
                             f"• /status : Kiểm tra trạng thái & mốc ngày hiện tại\n"
-                            f"Facebook: hiển thị kết quả và trạng thái 30 ngày, không tự loại."
+                            f"Bộ lọc áp dụng cho cả Instagram và Facebook."
                         )
                         continue
                     elif cmd == "/loc_on":
@@ -648,18 +660,29 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
                     if not items:
                         continue
 
-                    send_telegram_message(token, chat_id, f"⚡ Đang quét nhanh {len(items)} link (Mốc giữ bài: từ {cutoff_str} trở lên)...")
+                    filter_label = f"Mốc giữ bài: từ {cutoff_str} trở lên" if filter_enabled else "Không lọc ngày"
+                    send_telegram_message(token, chat_id, f"⚡ Đang quét nhanh {len(items)} link ({filter_label})...")
                     t0 = time.time()
                     ig_items = [(stt, url) for stt, url in items if (urlparse(url).hostname or "").removeprefix("www.").removeprefix("m.") == "instagram.com"]
                     fb_items = [(stt, url) for stt, url in items if allowed_facebook(url)]
                     valid_results, skipped_results = await process_batch_items(context, ig_items, filter_enabled)
                     fb_messages = []
+                    fb_kept = 0
                     for stt, url in fb_items:
                         try:
                             result = await asyncio.to_thread(inspect_facebook, url)
+                            post_date = facebook_date_string(result)
+                            keep, reason = check_date_filter(post_date, filter_enabled)
+                            if not keep:
+                                skipped_results.append({'stt': stt, 'url': url, 'reason': f"Facebook – {result.get('name') or 'Không rõ tên'} – {reason}"})
+                                continue
+                            fb_kept += 1
                             fb_messages.append(f"[STT {stt}]\n{format_facebook(result)}\nURL: {url}")
                         except Exception as exc:
-                            fb_messages.append(f"[STT {stt}] Facebook: Không truy xuất được ({type(exc).__name__})")
+                            if filter_enabled:
+                                skipped_results.append({'stt': stt, 'url': url, 'reason': f'Facebook – Không rõ ngày (N/A; {type(exc).__name__})'})
+                            else:
+                                fb_messages.append(f"[STT {stt}] Facebook: Không truy xuất được ({type(exc).__name__})")
                     for stt, url in items:
                         if (stt, url) not in ig_items and (stt, url) not in fb_items:
                             skipped_results.append({'stt': stt, 'url': url, 'reason': 'Nền tảng hoặc link chưa hỗ trợ'})
@@ -670,7 +693,7 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
 
                     send_telegram_message(token, chat_id,
                         f"🎉 XONG TRONG {elapsed}s!\n"
-                        f"• Nhận: {len(items)} | Instagram giữ: {len(valid_results)} | Facebook kiểm tra: {len(fb_items)} | Loại: {len(skipped_results)}"
+                        f"• Nhận: {len(items)} | Instagram giữ: {len(valid_results)} | Facebook giữ: {fb_kept} | Loại: {len(skipped_results)}"
                     )
 
                     for r_msg in format_telegram_results_messages(valid_results):
@@ -684,7 +707,7 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
                         send_telegram_message(token, chat_id, "\n".join(skip_lines))
 
             except Exception as e:
-                print(f"[Lỗi]: {e}")
+                print(f"[Lỗi]: {str(e).replace(token, '[REDACTED]')}")
                 await asyncio.sleep(2)
 
 
