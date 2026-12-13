@@ -356,7 +356,7 @@ def extract_stt_and_urls(raw_text):
     items = []
     if not raw_text:
         return items
-    url_pattern = r'https?://(?:www\.|m\.)?(?:instagram\.com|threads\.net|facebook\.com|fb\.watch|fb\.com)/[^\s,]*'
+    url_pattern = r'https?://(?:www\.|m\.)?(?:instagram\.com|threads\.net|threads\.com|facebook\.com|fb\.watch|fb\.com)/[^\s,]*'
     matches = list(re.finditer(url_pattern, raw_text, re.IGNORECASE))
     default_idx = 1
     for i, match in enumerate(matches):
@@ -490,6 +490,86 @@ async def scan_post_step1(context, stt, original_url):
     }
 
 
+def threads_parts(url):
+    parsed = urlparse(url)
+    if parsed.hostname not in ('threads.net', 'www.threads.net', 'm.threads.net', 'threads.com', 'www.threads.com', 'm.threads.com'):
+        return None
+    return re.fullmatch(r'/@([A-Za-z0-9_.]+)/post/([A-Za-z0-9_-]+)/?', parsed.path)
+
+
+async def scan_threads(context, stt, url):
+    item = dict(stt=stt, url_goc=url, username='N/A', ten_hien_thi='N/A', followers='N/A', ngay_dang='N/A', platform='Threads')
+    match = threads_parts(url)
+    if not match:
+        return item
+    username, code = match.groups()
+    item['username'] = username
+    page = await context.new_page()
+    try:
+        await page.goto(f'https://www.threads.com/@{username}/post/{code}', wait_until='domcontentloaded', timeout=15000)
+        try:
+            await page.locator('time').first.wait_for(timeout=5000)
+        except Exception:
+            pass
+        # Only accept timestamps linked to the requested post.
+        dates = await page.locator('time[datetime]').evaluate_all("""els => els.map(e => ({date:e.getAttribute('datetime'), href:e.closest('a')?.href || ''}))""")
+        for entry in dates:
+            linked = threads_parts(entry['href'])
+            if linked and linked.group(1).lower() == username.lower() and linked.group(2) == code:
+                try:
+                    dt = datetime.fromisoformat(entry['date'].replace('Z', '+00:00'))
+                    if dt.tzinfo is not None and dt.astimezone(VN_TZ).date() <= get_vn_today():
+                        item['ngay_dang'] = dt.astimezone(VN_TZ).strftime('%d/%m/%Y')
+                        break
+                except (ValueError, TypeError):
+                    pass
+    except Exception:
+        pass
+    finally:
+        await page.close()
+    return item
+
+
+async def threads_profile(context, item):
+    username = item['username']
+    if username == 'N/A':
+        return item
+    page = await context.new_page()
+    try:
+        await page.goto(f'https://www.threads.com/@{username}', wait_until='domcontentloaded', timeout=15000)
+        await asyncio.sleep(1)
+        if urlparse(page.url).path.rstrip('/').lower() != ('/@' + username).lower():
+            return item
+        # Use profile metadata only when it identifies the requested username.
+        title = await page.locator('meta[property="og:title"]').get_attribute('content', timeout=2500)
+        if title and re.search(r'\(@' + re.escape(username) + r'\)', title, re.I):
+            item['ten_hien_thi'] = clean_display_name(title.split('(@', 1)[0])
+            desc = await page.locator('meta[property="og:description"]').get_attribute('content', timeout=2500)
+            if desc:
+                m = re.match(r'\s*([0-9]+(?:[.,][0-9]+)*\s*(?:K|M|B)?)\s+followers\b', desc, re.I)
+                if m:
+                    item['followers'] = parse_and_round_follower(m.group(1))
+    except Exception:
+        pass
+    finally:
+        await page.close()
+    return item
+
+
+async def process_threads(context, items, filter_enabled):
+    kept, skipped = [], []
+    for stt, url in items:
+        item = await scan_threads(context, stt, url)
+        ok, reason = check_date_filter(item['ngay_dang'], filter_enabled)
+        if not threads_parts(url) or not ok:
+            skipped.append(dict(stt=stt, url=url, reason='Threads – ' + (reason if threads_parts(url) else 'Link bài viết không hợp lệ')))
+            continue
+        item = await threads_profile(context, item)
+        item['account_display'] = format_account_display(item['ten_hien_thi'], item['username'])
+        kept.append(item)
+    return kept, skipped
+
+
 async def process_batch_items(context, items_with_stt, filter_enabled=True):
     valid_results = []
     skipped_results = []
@@ -566,8 +646,8 @@ def format_telegram_results_messages(valid_results):
     current_msg = ""
     for item in valid_results:
         block = (
-            f"✅ [STT {item['stt']}]\n"
-            f"1. Tên tài khoản: {item['account_display']}\n"
+            f"✅ [STT {item['stt']}]" + (" – THREADS" if item.get("platform") == "Threads" else "") + "\n"
+            + f"1. Tên tài khoản: {item['account_display']}\n"
             f"2. Số follow: {item['followers']}\n"
             f"3. URL bài viết: {item['url_goc']}\n"
             f"4. Ngày đăng: {item['ngay_dang']}\n"
@@ -635,12 +715,12 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
 
                     if cmd in ["/start", "/help"]:
                         send_telegram_message(token, chat_id,
-                            f"⚡ SocialCheck Instagram + Facebook (Hôm nay: {today_str})\n"
+                            f"⚡ SocialCheck Instagram + Facebook + Threads (Hôm nay: {today_str})\n"
                             f"📌 Mốc lọc tự động: Giữ bài từ {cutoff_str} trở lên (dưới {cutoff_str} loại bỏ)\n"
                             f"• /loc_on : Bật lọc theo mốc ngày tháng trước\n"
                             f"• /loc_off : Tắt lọc (Lấy tất cả)\n"
                             f"• /status : Kiểm tra trạng thái & mốc ngày hiện tại\n"
-                            f"Bộ lọc áp dụng cho cả Instagram và Facebook."
+                            f"Bộ lọc áp dụng cho Instagram, Facebook và Threads."
                         )
                         continue
                     elif cmd == "/loc_on":
@@ -666,6 +746,9 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
                     ig_items = [(stt, url) for stt, url in items if (urlparse(url).hostname or "").removeprefix("www.").removeprefix("m.") == "instagram.com"]
                     fb_items = [(stt, url) for stt, url in items if allowed_facebook(url)]
                     valid_results, skipped_results = await process_batch_items(context, ig_items, filter_enabled)
+                    th_items = [(stt, url) for stt, url in items if (urlparse(url).hostname or "").removeprefix("www.").removeprefix("m.") in ("threads.net", "threads.com")]
+                    th_results, th_skipped = await process_threads(context, th_items, filter_enabled)
+                    skipped_results.extend(th_skipped)
                     fb_messages = []
                     fb_kept = 0
                     for stt, url in fb_items:
@@ -684,7 +767,7 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
                             else:
                                 fb_messages.append(f"[STT {stt}] Facebook: Không truy xuất được ({type(exc).__name__})")
                     for stt, url in items:
-                        if (stt, url) not in ig_items and (stt, url) not in fb_items:
+                        if (stt, url) not in ig_items and (stt, url) not in fb_items and (stt, url) not in th_items:
                             skipped_results.append({'stt': stt, 'url': url, 'reason': 'Nền tảng hoặc link chưa hỗ trợ'})
                     elapsed = round(time.time() - t0, 1)
 
@@ -693,10 +776,10 @@ async def run_telegram_bot(token, sheet_url, initial_filter_enabled=True):
 
                     send_telegram_message(token, chat_id,
                         f"🎉 XONG TRONG {elapsed}s!\n"
-                        f"• Nhận: {len(items)} | Instagram giữ: {len(valid_results)} | Facebook giữ: {fb_kept} | Loại: {len(skipped_results)}"
+                        f"• Nhận: {len(items)} | Instagram giữ: {len(valid_results)} | Facebook giữ: {fb_kept} | Threads giữ: {len(th_results)} | Loại: {len(skipped_results)}"
                     )
 
-                    for r_msg in format_telegram_results_messages(valid_results):
+                    for r_msg in format_telegram_results_messages(sorted(valid_results + th_results, key=natural_sort_key)):
                         send_telegram_message(token, chat_id, r_msg)
 
                     for fb_msg in fb_messages:
