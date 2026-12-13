@@ -500,13 +500,27 @@ def threads_parts(url):
 async def scan_threads(context, stt, url):
     item = dict(stt=stt, url_goc=url, username='N/A', ten_hien_thi='N/A', followers='N/A', ngay_dang='N/A', platform='Threads')
     match = threads_parts(url)
-    if not match:
+    parsed = urlparse(url)
+    share = parsed.hostname in ('threads.net', 'www.threads.net', 'm.threads.net', 'threads.com', 'www.threads.com', 'm.threads.com') and re.fullmatch(r'/share/[A-Za-z0-9_-]+/?', parsed.path)
+    if not match and not share:
+        item['threads_error'] = 'Link bài viết không hợp lệ'
         return item
-    username, code = match.groups()
-    item['username'] = username
     page = await context.new_page()
     try:
-        await page.goto(f'https://www.threads.com/@{username}/post/{code}', wait_until='domcontentloaded', timeout=15000)
+        if share:
+            item['threads_error'] = 'Không xác định được bài viết từ link chia sẻ'
+            await page.goto(url, wait_until='domcontentloaded', timeout=15000)
+            if not threads_parts(page.url):
+                await page.wait_for_url(lambda u: bool(threads_parts(u)), timeout=8000)
+            match = threads_parts(page.url)
+            if not match:
+                return item
+        else:
+            username, code = match.groups()
+            await page.goto(f'https://www.threads.com/@{username}/post/{code}', wait_until='domcontentloaded', timeout=15000)
+        username, code = match.groups()
+        item['username'] = username
+        item.pop('threads_error', None)
         try:
             await page.locator('time').first.wait_for(timeout=5000)
         except Exception:
@@ -561,8 +575,8 @@ async def process_threads(context, items, filter_enabled):
     for stt, url in items:
         item = await scan_threads(context, stt, url)
         ok, reason = check_date_filter(item['ngay_dang'], filter_enabled)
-        if not threads_parts(url) or not ok:
-            skipped.append(dict(stt=stt, url=url, reason='Threads – ' + (reason if threads_parts(url) else 'Link bài viết không hợp lệ')))
+        if item.get('threads_error') or not ok:
+            skipped.append(dict(stt=stt, url=url, reason='Threads – ' + (item.get('threads_error') or reason)))
             continue
         item = await threads_profile(context, item)
         item['account_display'] = format_account_display(item['ten_hien_thi'], item['username'])
